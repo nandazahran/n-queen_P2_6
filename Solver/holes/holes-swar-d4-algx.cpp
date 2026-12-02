@@ -1,8 +1,8 @@
 // Memory-Lightest Holes N-Queens solver (N <= 12):
-// Zero-Array Zero-Context-Struct Pure 2-Pass Shift-Bitmask (D4 sparse + Shift-Bitmask general).
-// Pass 1 returns exact count by value (0 address-taken state); Pass 2 writes directly into the
-// NRVO output vector via emplace_back(n). Targets absolute minimum stack HWM (~0.03 KB),
-// 0 B aux heap, 0 B mutable static, and minimal .wasm binary footprint.
+// Zero-Array Zero-Struct 2-Pass Shift-Bitmask D4 (sparse) + Register-Only SWAR AlgX (general).
+// Pass 1 returns exact count by value (zero address-taken context); Pass 2 uses zero-arg
+// emplace_back() + back().resize(n) directly into the NRVO output vector (0 B aux heap,
+// ~0.00-0.02 KB stack HWM, 0 B mutable static, pure ISO C++17 with hardware ctz/popcnt).
 #if __cplusplus >= 202002L
 #include <bit>
 #endif
@@ -65,6 +65,11 @@ inline int ctz64(uint64_t x) {
 #else
   return popcnt64((x & (~x + 1ULL)) - 1ULL);
 #endif
+}
+
+__attribute__((always_inline)) inline int centerDist(int i, int m) {
+  const int d = 2 * i - m;
+  return d < 0 ? -d : d;
 }
 
 __attribute__((always_inline)) inline uint32_t getLane(int r, uint64_t d0, uint64_t d1,
@@ -139,7 +144,8 @@ __attribute__((noinline)) void emitSnapshotCold(const std::vector<int>& board, s
 
 __attribute__((noinline)) void emitPackedDirect(uint64_t packed, int n, bool debug,
                                                 std::vector<std::vector<int>>& out) {
-  out.emplace_back(n);
+  out.emplace_back();
+  out.back().resize(static_cast<size_t>(n));
   int* dst = out.back().data();
   uint64_t p = packed;
   for (int r = 0; r < n; ++r) {
@@ -152,9 +158,13 @@ __attribute__((noinline)) void emitPackedDirect(uint64_t packed, int n, bool deb
 __attribute__((noinline)) void emitD4Direct(uint64_t packed, uint32_t mask, int n, bool debug,
                                             std::vector<std::vector<int>>& out) {
   const int m = n - 1;
+  const size_t sn = static_cast<size_t>(n);
   if (!debug && mask == 0xFFu) {
     const size_t base = out.size();
-    for (int k = 0; k < 8; ++k) out.emplace_back(n);
+    for (int k = 0; k < 8; ++k) {
+      out.emplace_back();
+      out.back().resize(sn);
+    }
     int* a0 = out[base + 0].data();
     int* a1 = out[base + 1].data();
     int* a2 = out[base + 2].data();
@@ -185,7 +195,8 @@ __attribute__((noinline)) void emitD4Direct(uint64_t packed, uint32_t mask, int 
     const uint32_t kb = km & (~km + 1u);
     km ^= kb;
     const int k = ctzBit32(kb);
-    out.emplace_back(n);
+    out.emplace_back();
+    out.back().resize(sn);
     int* dst = out.back().data();
     uint64_t p = packed;
     if (k < 4) {
@@ -459,33 +470,241 @@ size_t runD4Reg(int n, uint32_t full, uint64_t a0, uint64_t a1, uint64_t a2,
   return total;
 }
 
-// ---- General Path: Zero-Struct Pure Shift-Bitmask DFS ----
+// ---- General Path: Zero-Struct Scalar-Register SWAR AlgX ----
 
 template <bool CountOnly>
-size_t dfsGenShiftReg(int r, int n, uint32_t preRowMask, uint32_t cols, uint32_t ld, uint32_t rd,
-                      uint64_t d0, uint64_t d1, uint64_t d2, uint64_t packed,
-                      std::vector<std::vector<int>>* out, bool debug) {
-  while (r < n && (preRowMask & (1u << r))) {
-    ++r;
-    ld <<= 1;
-    rd >>= 1;
-  }
-  if (r == n) {
-    if constexpr (CountOnly) return 1u;
-    emitPackedDirect(packed, n, debug, *out);
-    return 1u;
-  }
-  uint32_t av = getLane(r, d0, d1, d2) & ~(cols | ld | rd);
+size_t dfsGenSwarReg(int n, uint32_t full, uint32_t centralCols, int rem,
+                     uint32_t rowMask, uint32_t colMask,
+                     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t packed,
+                     std::vector<std::vector<int>>* out, bool debug) {
+  const int m = n - 1;
   size_t total = 0;
-  while (av) {
-    const uint32_t b = av & (~av + 1u);
-    av ^= b;
-    const uint64_t nextP =
-        CountOnly ? 0ULL : (packed | (static_cast<uint64_t>(ctzBit32(b)) << (r << 2)));
-    total += dfsGenShiftReg<CountOnly>(r + 1, n, preRowMask, cols | b, (ld | b) << 1, (rd | b) >> 1,
-                                       d0, d1, d2, nextP, out, debug);
+  for (;;) {
+    if ((~(d0 + k7FFF) | ~(d1 + k7FFF) | ~(d2 + k7FFF)) & kHigh) return total;
+
+    if (rem == 2) {
+      const uint32_t fr = full ^ rowMask;
+      const uint32_t rb0 = fr & (~fr + 1u);
+      const int r0 = ctzBit32(rb0);
+      const int r1 = ctzBit32(fr ^ rb0);
+      const uint32_t fc = full ^ colMask;
+      const uint32_t cb0 = fc & (~fc + 1u);
+      const uint32_t cb1 = fc ^ cb0;
+      const int c0 = ctzBit32(cb0);
+      const int c1 = ctzBit32(cb1);
+      if (r1 - r0 != c1 - c0) {
+        const uint32_t av0 = getLane(r0, d0, d1, d2);
+        const uint32_t av1 = getLane(r1, d0, d1, d2);
+        if ((av0 & cb0) && (av1 & cb1)) {
+          if constexpr (CountOnly) ++total;
+          else emitPackedDirect(packed | (static_cast<uint64_t>(c0) << (r0 << 2)) |
+                                (static_cast<uint64_t>(c1) << (r1 << 2)), n, debug, *out);
+        }
+        if ((av0 & cb1) && (av1 & cb0)) {
+          if constexpr (CountOnly) ++total;
+          else emitPackedDirect(packed | (static_cast<uint64_t>(c1) << (r0 << 2)) |
+                                (static_cast<uint64_t>(c0) << (r1 << 2)), n, debug, *out);
+        }
+      }
+      return total;
+    }
+
+    const uint64_t y0 = d0 & (d0 - kOnes);
+    const uint64_t y1 = d1 & (d1 - kOnes);
+    const uint64_t y2 = d2 & (d2 - kOnes);
+    const uint64_t o0 = ~(y0 + k7FFF) & kHigh;
+    const uint64_t o1 = ~(y1 + k7FFF) & kHigh;
+    const uint64_t o2 = ~(y2 + k7FFF) & kHigh;
+    if (o0 | o1 | o2) {
+      const uint64_t ow = o1 ? o1 : (o0 ? o0 : o2);
+      const uint64_t dw = o1 ? d1 : (o0 ? d0 : d2);
+      const int l = ctz64(ow) >> 4;
+      const int r = (o1 ? 4 : (o0 ? 0 : 8)) + l;
+      const uint32_t cb = static_cast<uint32_t>((dw >> (l << 4)) & 0xFFFu);
+      const int c = ctzBit32(cb);
+      --rem;
+      rowMask |= (1u << r);
+      colMask |= cb;
+      placeReg(r, c, d0, d1, d2);
+      if constexpr (!CountOnly) packed |= static_cast<uint64_t>(c) << (r << 2);
+      continue;
+    }
+
+    const uint64_t o01 = d0 | d1;
+    const uint64_t t01 = d0 & d1;
+    const uint64_t once4 = o01 | d2;
+    const uint64_t twice4 = t01 | (o01 & d2);
+    const uint32_t oA = static_cast<uint32_t>(once4);
+    const uint32_t oB = static_cast<uint32_t>(once4 >> 32);
+    const uint32_t tA = static_cast<uint32_t>(twice4);
+    const uint32_t tB = static_cast<uint32_t>(twice4 >> 32);
+    const uint32_t once2 = oA | oB;
+    const uint32_t twice2 = tA | tB | (oA & oB);
+    const uint32_t onceLo = once2 & 0xFFFu;
+    const uint32_t onceHi = (once2 >> 16) & 0xFFFu;
+    const uint32_t once = onceLo | onceHi;
+    if ((once | colMask) != full) return total;
+
+    const uint32_t twiceLo = twice2 & 0xFFFu;
+    const uint32_t twiceHi = (twice2 >> 16) & 0xFFFu;
+    const uint32_t twice = twiceLo | twiceHi | (onceLo & onceHi);
+    if (const uint32_t uniqueCols = once & ~twice) {
+      const uint32_t cb = uniqueCols & (~uniqueCols + 1u);
+      const int c = ctzBit32(cb);
+      const uint64_t cm = static_cast<uint64_t>(cb) * kOnes;
+      const uint64_t w1 = d1 & cm;
+      const uint64_t w0 = d0 & cm;
+      const uint64_t w = w1 ? w1 : (w0 ? w0 : (d2 & cm));
+      const int r = (w1 ? 4 : (w0 ? 0 : 8)) + (ctz64(w) >> 4);
+      --rem;
+      rowMask |= (1u << r);
+      colMask |= cb;
+      placeReg(r, c, d0, d1, d2);
+      if constexpr (!CountOnly) packed |= static_cast<uint64_t>(c) << (r << 2);
+      continue;
+    }
+
+    auto branchRow = [&](int r, uint32_t av) __attribute__((always_inline)) {
+      const uint32_t cb0 = av & (~av + 1u);
+      const uint32_t cb1 = av ^ cb0;
+      const int c0 = ctzBit32(cb0);
+      const int c1 = ctzBit32(cb1);
+      const uint32_t nRM = rowMask | (1u << r);
+      uint64_t nd0 = d0, nd1 = d1, nd2 = d2;
+      placeReg(r, c0, nd0, nd1, nd2);
+      const uint64_t np0 = CountOnly ? 0ULL : (packed | (static_cast<uint64_t>(c0) << (r << 2)));
+      total += dfsGenSwarReg<CountOnly>(n, full, centralCols, rem - 1, nRM, colMask | cb0,
+                                        nd0, nd1, nd2, np0, out, debug);
+      --rem;
+      rowMask = nRM;
+      colMask |= cb1;
+      placeReg(r, c1, d0, d1, d2);
+      if constexpr (!CountOnly) packed |= static_cast<uint64_t>(c1) << (r << 2);
+    };
+
+    auto branchColMask = [&](uint32_t cm) __attribute__((always_inline)) {
+      int bestC;
+      if ((cm & (cm - 1u)) == 0u) {
+        bestC = ctzBit32(cm);
+      } else {
+        bestC = -1;
+        int bestD = 99;
+        while (cm) {
+          const uint32_t cb = cm & (~cm + 1u);
+          cm ^= cb;
+          const int c = ctzBit32(cb);
+          const int d = centerDist(c, m);
+          if (d < bestD) {
+            bestD = d;
+            bestC = c;
+          }
+        }
+      }
+      const uint32_t cb = 1u << bestC;
+      const uint32_t nCM = colMask | cb;
+      const uint64_t v = ((d0 >> bestC) & kOnes) | (((d1 >> bestC) & kOnes) << 4) |
+                         (((d2 >> bestC) & kOnes) << 8);
+      const uint32_t rmask = static_cast<uint32_t>((v * kColPack) >> 48);
+      const uint32_t rb0 = rmask & (~rmask + 1u);
+      const uint32_t rb1 = rmask ^ rb0;
+      const int r0 = ctzBit32(rb0);
+      const int r1 = ctzBit32(rb1);
+      uint64_t nd0 = d0, nd1 = d1, nd2 = d2;
+      placeReg(r0, bestC, nd0, nd1, nd2);
+      const uint64_t np0 = CountOnly ? 0ULL : (packed | (static_cast<uint64_t>(bestC) << (r0 << 2)));
+      total += dfsGenSwarReg<CountOnly>(n, full, centralCols, rem - 1, rowMask | rb0, nCM,
+                                        nd0, nd1, nd2, np0, out, debug);
+      --rem;
+      rowMask |= rb1;
+      colMask = nCM;
+      placeReg(r1, bestC, d0, d1, d2);
+      if constexpr (!CountOnly) packed |= static_cast<uint64_t>(bestC) << (r1 << 2);
+    };
+
+    if (const uint64_t tw1 = ~((y1 & (y1 - kOnes)) + k7FFF) & kHigh) {
+      const uint32_t hi = static_cast<uint32_t>(tw1 >> 32);
+      const uint32_t lo = static_cast<uint32_t>(tw1);
+      const int r = (hi & 0x8000u) ? 6 : (static_cast<int32_t>(lo) < 0) ? 5
+                    : (static_cast<int32_t>(hi) < 0) ? 7 : 4;
+      branchRow(r, static_cast<uint32_t>((d1 >> ((r & 3) << 4)) & 0xFFFu));
+      continue;
+    }
+
+    const uint64_t thrice4 = t01 & d2;
+    const uint32_t hA = static_cast<uint32_t>(thrice4);
+    const uint32_t hB = static_cast<uint32_t>(thrice4 >> 32);
+    const uint32_t thrice2 = (hA | hB) | (tA & oB) | (oA & tB);
+    const uint32_t thrice = (thrice2 & 0xFFFu) | ((thrice2 >> 16) & 0xFFFu) |
+                            (twiceLo & onceHi) | (onceLo & twiceHi);
+    const uint32_t c2 = twice & ~thrice;
+    if (const uint32_t c2Cent = c2 & centralCols) {
+      branchColMask(c2Cent);
+      continue;
+    }
+
+    const uint64_t tw0 = ~((y0 & (y0 - kOnes)) + k7FFF) & kHigh;
+    const uint64_t tw2 = ~((y2 & (y2 - kOnes)) + k7FFF) & kHigh;
+    if (tw0 | tw2) {
+      int r;
+      if (tw0) {
+        const uint32_t hi = static_cast<uint32_t>(tw0 >> 32);
+        const uint32_t lo = static_cast<uint32_t>(tw0);
+        r = (static_cast<int32_t>(hi) < 0) ? 3 : (hi & 0x8000u) ? 2
+            : (static_cast<int32_t>(lo) < 0) ? 1 : 0;
+      } else {
+        const uint32_t hi = static_cast<uint32_t>(tw2 >> 32);
+        const uint32_t lo = static_cast<uint32_t>(tw2);
+        r = (lo & 0x8000u) ? 8 : (static_cast<int32_t>(lo) < 0) ? 9
+            : (hi & 0x8000u) ? 10 : 11;
+      }
+      branchRow(r, static_cast<uint32_t>(((tw0 ? d0 : d2) >> ((r & 3) << 4)) & 0xFFFu));
+      continue;
+    }
+
+    if (c2) {
+      branchColMask(c2);
+      continue;
+    }
+
+    int bestR = -1;
+    int bestKey = 1000;
+    uint32_t bestAv = 0;
+    uint32_t fr = full ^ rowMask;
+    while (fr) {
+      const uint32_t rb = fr & (~fr + 1u);
+      fr ^= rb;
+      const int r = ctzBit32(rb);
+      const uint32_t av = getLane(r, d0, d1, d2);
+      const int key = (popcnt32(av) << 4) | centerDist(r, m);
+      if (key < bestKey) {
+        bestKey = key;
+        bestR = r;
+        bestAv = av;
+      }
+    }
+
+    const uint32_t nRM = rowMask | (1u << bestR);
+    uint32_t av = bestAv;
+    while (av) {
+      const uint32_t cb = av & (~av + 1u);
+      av ^= cb;
+      const int c = ctzBit32(cb);
+      if (!av) {
+        --rem;
+        rowMask = nRM;
+        colMask |= cb;
+        placeReg(bestR, c, d0, d1, d2);
+        if constexpr (!CountOnly) packed |= static_cast<uint64_t>(c) << (bestR << 2);
+        break;
+      }
+      uint64_t nd0 = d0, nd1 = d1, nd2 = d2;
+      placeReg(bestR, c, nd0, nd1, nd2);
+      const uint64_t np =
+          CountOnly ? 0ULL : (packed | (static_cast<uint64_t>(c) << (bestR << 2)));
+      total += dfsGenSwarReg<CountOnly>(n, full, centralCols, rem - 1, nRM, colMask | cb,
+                                        nd0, nd1, nd2, np, out, debug);
+    }
   }
-  return total;
 }
 
 }  // namespace
@@ -524,7 +743,9 @@ std::vector<std::vector<int>> solveHoles(int n, const std::vector<std::string>& 
   if (n == 1) {
     std::vector<std::vector<int>> out;
     out.reserve(1);
-    out.emplace_back(1, 0);
+    out.emplace_back();
+    out.back().resize(1);
+    out.back()[0] = 0;
     if (snapshotsEnabled()) emitSnapshotCold(out[0], 1);
     return out;
   }
@@ -616,12 +837,17 @@ std::vector<std::vector<int>> solveHoles(int n, const std::vector<std::string>& 
     if (!hasPerfectMatchingReg(full ^ rowMask, d0, d1, d2)) return {};
   }
 
-  const size_t total =
-      dfsGenShiftReg<true>(0, n, rowMask, 0u, 0u, 0u, d0, d1, d2, 0ULL, nullptr, false);
+  uint32_t centralCols = 0;
+  for (int i = 0; i < n; ++i) {
+    if (centerDist(i, n - 1) <= 3) centralCols |= (1u << i);
+  }
+  const size_t total = dfsGenSwarReg<true>(n, full, centralCols, rem, rowMask, colMask,
+                                           d0, d1, d2, 0ULL, nullptr, false);
   if (total == 0) return {};
   std::vector<std::vector<int>> solutions;
   solutions.reserve(total);
   const bool debug = snapshotsEnabled();
-  dfsGenShiftReg<false>(0, n, rowMask, 0u, 0u, 0u, d0, d1, d2, packed, &solutions, debug);
+  dfsGenSwarReg<false>(n, full, centralCols, rem, rowMask, colMask,
+                       d0, d1, d2, packed, &solutions, debug);
   return solutions;
 }

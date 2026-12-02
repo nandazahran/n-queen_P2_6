@@ -830,7 +830,7 @@ __attribute__((noinline)) std::vector<std::vector<int>> solveD4Isolated(
   s.full = (1u << n) - 1u;
   s.buildTables(false, 0, 0, 0);
   if (holeCount == 0) {
-    s.runD4<kD4Clean>();
+    s.template runD4<kD4Clean>();
   } else {
     const int m = n - 1;
     for (int hr = 0; hr < n; ++hr) {
@@ -847,7 +847,7 @@ __attribute__((noinline)) std::vector<std::vector<int>> solveD4Isolated(
         s.killMask[m - hc][m - hr] |= 128u;
       }
     }
-    s.runD4<kD4Holes>();
+    s.template runD4<kD4Holes>();
   }
   return s.materializeD4();
 }
@@ -861,7 +861,7 @@ __attribute__((noinline)) std::vector<std::vector<int>> solveGenIsolated(
   s.m = n - 1;
   s.full = (1u << n) - 1u;
   s.buildTables(true, d0, d1, d2);
-  s.dfs<kGenBuf>(rem, rowMask, colMask, d0, d1, d2, packed);
+  s.template dfs<kGenBuf>(rem, rowMask, colMask, d0, d1, d2, packed);
   std::vector<std::vector<int>> solutions;
   if (s.total == 0) return solutions;
   solutions.reserve(s.total);
@@ -881,7 +881,7 @@ __attribute__((noinline)) std::vector<std::vector<int>> solveGenIsolated(
   } else {
     s.out = &solutions;
     s.debug = dbg;
-    s.dfs<kGenEmit>(rem, rowMask, colMask, d0, d1, d2, packed);
+    s.template dfs<kGenEmit>(rem, rowMask, colMask, d0, d1, d2, packed);
   }
   return solutions;
 }
